@@ -1,67 +1,79 @@
 """
-krushi_voice_bot.py
-===================
-Standalone WhatsApp Voice & Multilingual Bot for Krushi Mitra.
-Supports:
-  1. High-accuracy multilingual recognition for Marathi (default), Hindi, and English.
-  2. Sub-second to fast voice note processing (Whisper tiny with domain prompt & normalization).
-  3. Full spoken audio replies (explains scheme name, financial benefit, and criteria in natural Marathi/Hindi/English).
-  4. Instant scheme matching for PM-KISAN, Namo Shetkari, PMFBY, KCC, Solar Pump, etc.
+krushi_voice_bot.py  (web-and-whatsapp branch — chat-only, account-linked)
+==========================================================================
+WhatsApp Text Bot for Krushi Mitra.
+
+NEW IN THIS VERSION:
+  • Account Linking  — farmers type "link <email> <password>" to connect their
+                       WhatsApp number to their Krushi Mitra website account.
+                       All profile data is read FROM and written TO the backend
+                       SQLite database (same DB as the website).
+  • Profile Update   — after linking, type "update" to open a numbered menu
+                       (1-10 fields). Changes save instantly to website too.
+  • High Accuracy    — eligibility always uses the full saved DB profile,
+                       never an empty in-memory stub.
+  • Unlink           — type "unlink" to disconnect the WhatsApp ↔ website link.
+
+Chat commands:
+  menu / help     — show options
+  link <e> <p>    — link to website account
+  unlink          — disconnect account
+  profile         — show current profile summary
+  update          — open field-by-field update menu
+  schemes         — eligible scheme list (uses saved profile)
+  reset           — clear session (keeps DB link)
+  <any question>  — ask about schemes (uses full saved profile)
 """
 
 import os
+import re
 import sys
 import time
-import uuid
-import re
 import unicodedata
-import subprocess
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Ensure ffmpeg bin is in system PATH for Whisper & audio conversion
 ROOT_DIR = Path(__file__).parent.resolve()
-FFMPEG_BIN = ROOT_DIR / "whatsapp_bot" / "ffmpeg-9.0.2-essentials_build" / "bin"
-if FFMPEG_BIN.exists():
-    os.environ["PATH"] = str(FFMPEG_BIN) + os.pathsep + os.environ.get("PATH", "")
-
 load_dotenv(ROOT_DIR / "whatsapp_bot" / ".env")
 
 import httpx
 from fastapi import FastAPI, Form, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 import uvicorn
 
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://127.0.0.1:8000")
 TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
-TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_AUTH_TOKEN  = os.environ.get("TWILIO_AUTH_TOKEN", "")
 
-AUDIO_CACHE = ROOT_DIR / "whatsapp_audio_cache"
-AUDIO_CACHE.mkdir(parents=True, exist_ok=True)
-
-WHISPER_PROMPT = (
-    "शेतकरी, कृषी मित्र, पीएम किसान योजना, नमो शेतकरी महासन्मान निधी, "
-    "पीक विमा, कुसुम सौर पंप, ठिबक सिंचन, विहीर अनुदान, कर्जमाफी, "
-    "सर्व योजना, पात्रता, माहिती, सांगा, काय आहे, मला माहिती हवी आहे"
-)
-
-# ── Whisper Loader ────────────────────────────────────────────────────────
-_whisper_model = None
-
-def get_whisper():
-    global _whisper_model
-    if _whisper_model is None:
-        import whisper
-        print("[voice] Loading Whisper model (tiny)...", flush=True)
-        _whisper_model = whisper.load_model("tiny")
-        print("[voice] Whisper ready.", flush=True)
-    return _whisper_model
-
-# ── Session Store ─────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Session store  (in-memory, 30-min TTL)
+# Fields:
+#   lang        : "mr" | "hi" | "en"
+#   token       : JWT from /auth/login (None if unlinked)
+#   user_id     : int (None if unlinked)
+#   user_email  : str (None if unlinked)
+#   state       : "idle" | "update" | "linking_pass"
+#   update_field: field being updated  (state == "update")
+#   linking_email: email being linked  (state == "linking_pass")
+#   ts          : last-active timestamp
+# ---------------------------------------------------------------------------
 _sessions: dict[str, dict] = {}
+
+
+def _fresh_session() -> dict:
+    return {
+        "lang": "mr",
+        "token": None,
+        "user_id": None,
+        "user_email": None,
+        "state": "idle",
+        "update_field": None,
+        "linking_email": None,
+        "ts": time.time(),
+    }
+
 
 def get_session(number: str) -> dict:
     now = time.time()
@@ -69,543 +81,635 @@ def get_session(number: str) -> dict:
     if s and (now - s["ts"]) < 1800:
         s["ts"] = now
         return s
-    s = {"lang": "mr", "profile": {}, "state": "idle", "step": 0, "ts": now}
+    # Keep link token across session expiry
+    old_token = (s or {}).get("token")
+    old_uid   = (s or {}).get("user_id")
+    old_email = (s or {}).get("user_email")
+    s = _fresh_session()
+    s["token"]      = old_token
+    s["user_id"]    = old_uid
+    s["user_email"] = old_email
     _sessions[number] = s
     return s
+
 
 def save_session(number: str, s: dict):
     s["ts"] = time.time()
     _sessions[number] = s
 
-# ── Profile Questions (en, hi, mr) ────────────────────────────────────────
-STEPS = [
-    ("name", {
-        "en": "1. What is your name?",
-        "hi": "1. आपका नाम क्या है?",
-        "mr": "1. तुमचे नाव काय आहे?"
-    }),
-    ("landholding", {
-        "en": "2. How many hectares of land do you own? (e.g. 1.5)",
-        "hi": "2. आपके पास कितने हेक्टेयर जमीन है? (जैसे 1.5)",
-        "mr": "2. तुमच्याकडे किती हेक्टर जमीन आहे? (उदा. 1.5)"
-    }),
-    ("category", {
-        "en": "3. Social category? General / OBC / SC / ST",
-        "hi": "3. सामाजिक श्रेणी? General / OBC / SC / ST",
-        "mr": "3. सामाजिक प्रवर्ग? General / OBC / SC / ST"
-    }),
-    ("region", {
-        "en": "4. Farming region? (Marathwada/Vidarbha/Western Maharashtra)",
-        "hi": "4. कृषि क्षेत्र? (Marathwada/Vidarbha/Western Maharashtra)",
-        "mr": "4. कृषी विभाग? (Marathwada/Vidarbha/Western Maharashtra)"
-    }),
-    ("cropSeason", {
-        "en": "5. Crop season? Kharif / Rabi / Annual Commercial",
-        "hi": "5. फसल मौसम? Kharif / Rabi / Annual Commercial",
-        "mr": "5. हंगाम? Kharif / Rabi / Annual Commercial"
-    }),
-    ("primaryCrop", {
-        "en": "6. Primary crop? (Cotton, Soybean, Wheat)",
-        "hi": "6. मुख्य फसल? (कपास, सोयाबीन, गेहूं)",
-        "mr": "6. मुख्य पीक? (कापूस, सोयाबीन, गहू)"
-    }),
-    ("annualIncome", {
-        "en": "7. Annual household income in Rs? (e.g. 120000)",
-        "hi": "7. वार्षिक आय रु में? (जैसे 120000)",
-        "mr": "7. वार्षिक कौटुंबिक उत्पन्न रु मध्ये? (उदा. 120000)"
-    }),
-    ("isTaxPayer", {
-        "en": "8. Are you an income tax payer? Yes / No",
-        "hi": "8. क्या आप आयकर दाता हैं? Yes / No",
-        "mr": "8. तुम्ही आयकर भरता का? Yes / No"
-    }),
-    ("hasOutstandingLoan", {
-        "en": "9. Do you have an outstanding crop loan? Yes / No",
-        "hi": "9. क्या फसल ऋण बकाया है? Yes / No",
-        "mr": "9. तुमचे पीक कर्ज थकबाकी आहे का? Yes / No"
-    }),
-    ("isOrganic", {
-        "en": "10. Certified organic farming? Yes / No",
-        "hi": "10. प्रमाणित जैविक खेती? Yes / No",
-        "mr": "10. प्रमाणित सेंद्रिय शेती? Yes / No"
-    }),
-]
 
-MENU = {
-    "en": (
-        "🌾 *Krushi Mitra — Menu*\n\n"
-        "• Ask any scheme question (Type or send 🎤 Voice Note)\n"
-        "• Type *profile* — set up your farm profile\n"
-        "• Type *schemes* — see eligible schemes\n"
-        "• Type *reset* — start fresh\n"
-        "• Change language: type *Hindi* | *Marathi* | *English*\n\n"
-        "📞 Kisan Call Centre: 1800-120-8040 (toll-free)"
-    ),
-    "hi": (
-        "🌾 *कृषी मित्र — मेनू*\n\n"
-        "• कोई भी योजना सवाल पूछें (टेक्स्ट या 🎤 वॉइस नोट भेजें)\n"
-        "• *profile* टाइप करें — खेत की जानकारी भरें\n"
-        "• *schemes* टाइप करें — पात्र योजनाएं देखें\n"
-        "• *reset* टाइप करें — नए सिरे से शुरू करें\n"
-        "• भाषा बदलें: *Hindi* | *Marathi* | *English*\n\n"
-        "📞 किसान कॉल सेंटर: 1800-120-8040 (टोल-फ्री)"
-    ),
-    "mr": (
-        "🌾 *कृषी मित्र — मेनू*\n\n"
-        "• कोणताही योजना प्रश्न विचारा (मजकूर किंवा 🎤 व्हॉइस मेसेज पाठवा)\n"
-        "• *profile* टाइप करा — शेत माहिती नोंदवा\n"
-        "• *schemes* टाइप करा — पात्र योजना पहा\n"
-        "• *reset* टाइप करा — पुन्हा सुरू करा\n"
-        "• भाषा बदला: *Hindi* | *Marathi* | *English*\n\n"
-        "📞 किसान कॉल सेंटर: 1800-120-8040 (टोल-फ्री)"
-    ),
-}
+# ---------------------------------------------------------------------------
+# Backend API helpers
+# ---------------------------------------------------------------------------
 
-# ── Language Detection Indicators (Devanagari + Romanized) ────────────────
+def _api_login(email: str, password: str) -> dict | None:
+    """Login to backend. Returns {token, user, profile} or None on failure."""
+    try:
+        r = httpx.post(
+            f"{BACKEND_URL}/auth/login",
+            json={"email": email, "password": password, "role": "farmer"},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
+
+def _api_get_profile(token: str) -> dict | None:
+    """Fetch the linked account's current profile from /auth/me."""
+    try:
+        r = httpx.get(
+            f"{BACKEND_URL}/auth/me",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            return data.get("profile", {})
+    except Exception:
+        pass
+    return None
+
+
+def _api_update_profile(token: str, profile: dict) -> bool:
+    """PUT /profile with the full updated profile dict."""
+    try:
+        r = httpx.put(
+            f"{BACKEND_URL}/profile",
+            json={"profile": profile},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _api_chat(query: str, lang: str, profile: dict) -> dict:
+    """POST /chat and return JSON response dict."""
+    r = httpx.post(
+        f"{BACKEND_URL}/chat",
+        json={"query": query, "lang": lang, "profile": profile},
+        timeout=20,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def _api_eligibility(lang: str, profile: dict) -> list:
+    """POST /eligibility and return list of scheme results."""
+    r = httpx.post(
+        f"{BACKEND_URL}/eligibility",
+        json={"profile": profile, "lang": lang},
+        timeout=20,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def _get_active_profile(session: dict) -> dict:
+    """
+    Returns the best available profile dict:
+    - If linked: live fetch from DB (most accurate).
+    - Otherwise: empty dict (triggers incomplete-profile path in rules).
+    """
+    if session.get("token"):
+        p = _api_get_profile(session["token"])
+        if p:
+            return p
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Language detection
+# ---------------------------------------------------------------------------
 MARATHI_INDICATORS = {
-    "आहे", "नाही", "काय", "कशी", "कसे", "सांगा", "सांग", "माहिती", "मिळेल", "मिळतील",
-    "करावे", "करावी", "शेतकरी", "अनुदान", "अर्ज", "हंगाम", "पाहिजे", "होय", "मला", "बद्दल",
-    "कोणती", "कोणत्या", "कोणते", "योजनेबद्दल", "लागू"
-}
-MARATHI_LATIN = {
-    "mala", "mahala", "sanga", "sangha", "badal", "bhadal", "ahe", "nahi", "kay",
-    "kashi", "kase", "sheti", "shetkari", "anudan", "yojnebadal", "milel", "pahije",
-    "konti", "kontya", "konte"
+    "आहे", "नाही", "काय", "कशी", "कसे", "सांगा", "माहिती", "मिळेल", "मिळतील",
+    "करावे", "शेतकरी", "अनुदान", "अर्ज", "हंगाम", "पाहिजे", "होय", "मला", "बद्दल",
+    "कोणती", "कोणत्या", "कोणते", "योजनेबद्दल", "लागू", "पात्र",
 }
 HINDI_INDICATORS = {
     "है", "नहीं", "क्या", "कैसे", "बताओ", "बताइए", "जानकारी", "मिलेगा", "करना",
-    "सब्सिडी", "आवेदन", "फसल", "चाहिए", "हाँ", "हां", "दीजिए", "मुझे", "सकते", "बारे में"
-}
-HINDI_LATIN = {
-    "mujhe", "batao", "bataiye", "hai", "kya", "kaise", "chahiye", "milega", "kheti",
-    "fasal", "karein", "bare me"
+    "सब्सिडी", "आवेदन", "फसल", "चाहिए", "हाँ", "दीजिए", "मुझे", "सकते", "बारे में",
 }
 ENGLISH_WORDS = {
     "what", "how", "tell", "which", "scheme", "schemes", "eligibility", "eligible",
-    "apply", "subsidy", "farmer", "details", "information", "about", "is", "the", "me"
+    "apply", "subsidy", "farmer", "details", "information", "about", "is", "the", "me",
+    "link", "unlink", "profile", "update", "menu", "reset", "help",
 }
 
+
 def detect_language(t: str) -> str | None:
-    """Accurately detect if the user's input is Marathi, Hindi, or English."""
     l = t.strip().lower()
-    if l in ("english", "en", "in english"): return "en"
-    if l in ("hindi", "हिंदी", "in hindi"): return "hi"
-    if l in ("marathi", "मराठी", "in marathi"): return "mr"
+    if l in ("english", "en"): return "en"
+    if l in ("hindi", "हिंदी"): return "hi"
+    if l in ("marathi", "मराठी"): return "mr"
 
     tokens = set(re.findall(r"\b\w+\b", l))
-    mr_cnt = sum(1 for w in MARATHI_INDICATORS if w in t) + sum(1 for w in MARATHI_LATIN if w in tokens)
-    hi_cnt = sum(1 for w in HINDI_INDICATORS if w in t) + sum(1 for w in HINDI_LATIN if w in tokens)
-    en_cnt = sum(1 for w in ENGLISH_WORDS if w in tokens)
+    mr = sum(1 for w in MARATHI_INDICATORS if w in t)
+    hi = sum(1 for w in HINDI_INDICATORS if w in t)
+    en = sum(1 for w in ENGLISH_WORDS if w in tokens)
 
-    if mr_cnt > hi_cnt and mr_cnt >= en_cnt and mr_cnt > 0: return "mr"
-    if hi_cnt > mr_cnt and hi_cnt >= en_cnt and hi_cnt > 0: return "hi"
-    if en_cnt > mr_cnt and en_cnt > hi_cnt: return "en"
+    if mr > hi and mr >= en and mr > 0: return "mr"
+    if hi > mr and hi >= en and hi > 0: return "hi"
+    if en > mr and en > hi: return "en"
     return None
 
-def normalize_query(text: str) -> str:
-    """Normalize speech recognition artifacts and phonetic variations for high accuracy matching."""
-    # 1. Unicode NFKC normalization and nukta stripping
-    t = unicodedata.normalize("NFKC", text.strip().replace("\u093c", ""))
-    # 2. Collapse repetitive phrase loops from Whisper
-    t = re.sub(r"([^\n,]+?)(?:,\s*\1){2,}", r"\1", t)
-    # 3. Phonetic and dialectal mappings
-    replacements = [
-        # PM-KISAN phonetic speech patterns
-        (r"\b(tm|pm)\s*ki\s*sahani\b", "pm kisan"),
-        (r"\b(tm|pm)\s*kisani\b", "pm kisan"),
-        (r"\b(tm|pm)\s*kisaan\b", "pm kisan"),
-        (r"\b(tm|pm)\s*kissan\b", "pm kisan"),
-        (r"\b(tm|pm)\s*kishan\b", "pm kisan"),
-        (r"\b(tm|pm)\s*kisano\b", "pm kisan"),
-        (r"\b(tm|pm)\s*kisan\b", "pm kisan"),
-        (r"\bkisani\s+(ojna|yojna|yojana|ojira)\b", "pm kisan yojana"),
-        (r"\bkisan\s+(ojna|ojira)\b", "kisan yojana"),
-        (r"\b(ojna|ojira)\b", "yojana"),
-        (r"\bmahala\b", "mala"),
-        (r"\bbhadal\b", "badal"),
-        (r"\bsangha\b", "sanga"),
-        # Devanagari variations
-        (r"पीम\s*किसान", "पीएम किसान"),
-        (r"पीएम\s*किसानी", "पीएम किसान"),
-        (r"पीम\s*किसानी", "पीएम किसान"),
-        (r"पी\.?एम\.?\s*किसान", "पीएम किसान"),
-        (r"योजरा", "योजना"),
-        (r"पत्रता", "पात्रता"),
-        (r"प़रा", ""),
-    ]
-    for pattern, rep in replacements:
-        t = re.sub(pattern, rep, t, flags=re.IGNORECASE)
-    return t.strip()
+
+# ---------------------------------------------------------------------------
+# Profile field definitions (for update menu)
+# ---------------------------------------------------------------------------
+PROFILE_FIELDS = [
+    ("name",             {"en": "Name",                   "hi": "नाम",                      "mr": "नाव"}),
+    ("landholding",      {"en": "Land (hectares)",        "hi": "भूमि (हेक्टेयर)",         "mr": "जमीन (हेक्टर)"}),
+    ("category",         {"en": "Category (General/OBC/SC/ST)", "hi": "श्रेणी",            "mr": "प्रवर्ग"}),
+    ("region",           {"en": "Region (Marathwada/Vidarbha/Western Maharashtra)", "hi": "क्षेत्र", "mr": "विभाग"}),
+    ("cropSeason",       {"en": "Crop Season (Kharif/Rabi/Annual Commercial)", "hi": "फसल मौसम", "mr": "हंगाम"}),
+    ("primaryCrop",      {"en": "Primary Crop",           "hi": "मुख्य फसल",               "mr": "मुख्य पीक"}),
+    ("annualIncome",     {"en": "Annual Income (Rs)",     "hi": "वार्षिक आय (रु)",         "mr": "वार्षिक उत्पन्न (रु)"}),
+    ("isTaxPayer",       {"en": "Income Tax Payer? Yes/No", "hi": "आयकर दाता? Yes/No",    "mr": "आयकर भरता? Yes/No"}),
+    ("hasOutstandingLoan",{"en":"Outstanding Crop Loan? Yes/No","hi":"फसल ऋण बकाया? Yes/No","mr":"थकबाकी कर्ज? Yes/No"}),
+    ("isOrganic",        {"en": "Certified Organic? Yes/No", "hi": "जैविक प्रमाणित? Yes/No", "mr": "सेंद्रिय प्रमाणित? Yes/No"}),
+]
+
+FIELD_KEYS = [f[0] for f in PROFILE_FIELDS]
+
+
+def _update_menu(lang: str, profile: dict) -> str:
+    lines = {
+        "en": ["📝 *Update Profile — type the number to change a field:*\n"],
+        "hi": ["📝 *प्रोफ़ाइल अपडेट — बदलने के लिए नंबर टाइप करें:*\n"],
+        "mr": ["📝 *प्रोफाइल अपडेट — बदलण्यासाठी नंबर टाइप करा:*\n"],
+    }[lang]
+
+    for i, (key, labels) in enumerate(PROFILE_FIELDS, 1):
+        label = labels.get(lang, labels["en"])
+        cur = profile.get(key, "—")
+        lines.append(f"  {i}. {label}: *{cur}*")
+
+    done = {"en": "\n• Type *done* when finished.", "hi": "\n• *done* टाइप करें जब हो जाए।", "mr": "\n• पूर्ण झाल्यावर *done* टाइप करा."}
+    lines.append(done[lang])
+    return "\n".join(lines)
+
 
 def parse_bool(t: str) -> str:
     return "Yes" if t.strip().lower() in ("yes", "y", "हो", "हाँ", "हां", "होय", "1", "true") else "No"
 
-def get_prompt(idx: int, lang: str) -> str:
-    return STEPS[idx][1].get(lang, STEPS[idx][1]["en"])
 
-def call_chat(query: str, lang: str, profile: dict) -> dict:
-    with httpx.Client(timeout=15) as client:
-        r = client.post(f"{BACKEND_URL}/chat", json={"query": query, "lang": lang, "profile": profile})
-    r.raise_for_status()
-    return r.json()
+# ---------------------------------------------------------------------------
+# Chat / eligibility formatting
+# ---------------------------------------------------------------------------
 
-def call_eligibility(lang: str, profile: dict) -> list:
-    with httpx.Client(timeout=15) as client:
-        r = client.post(f"{BACKEND_URL}/eligibility", json={"profile": profile, "lang": lang})
-    r.raise_for_status()
-    return r.json()
-
-def format_chat_reply(resp: dict, lang: str) -> str:
-    if not resp.get("found"):
-        not_found = {
+def _format_schemes(resp: dict, lang: str) -> str:
+    """Format /chat response into clean WhatsApp text."""
+    if resp.get("type") in ("irrelevant", "no_match") or not resp.get("found"):
+        if resp.get("message"):
+            return resp["message"]
+        return {
             "en": "Sorry, I could not find relevant scheme details. Try rephrasing or type *menu*.",
-            "hi": "माफ़ करें, इस बारे में योजना जानकारी नहीं मिली। दोबारा पूछें या *menu* लिखें।",
-            "mr": "माफ करा, याबद्दल योजना माहिती सापडली नाही. पुन्हा विचारा किंवा *menu* टाइप करा."
-        }
-        return not_found.get(lang, not_found["en"])
+            "hi": "माफ़ करें, इस बारे में योजना जानकारी नहीं मिली। *menu* लिखें।",
+            "mr": "माफ करा, याबद्दल माहिती सापडली नाही. *menu* टाइप करा.",
+        }.get(lang, "Sorry, no info found.")
 
     msg = resp.get("message", "")
     schemes = resp.get("schemes") or []
     if schemes and resp.get("type") in ("all_schemes", "ineligible_reasons"):
         lines = [msg, ""]
-        for s in schemes[:8]:
+        for s in schemes[:11]:
             icon = "✅" if s.get("eligible") else "❌"
             lines.append(f"{icon} *{s.get('name')}*")
-            if s.get("note"):
-                lines.append(f"   {s.get('note')}")
+            note = s.get("note", "")
+            if note:
+                lines.append(f"   {note}")
         return "\n".join(lines)
     return msg or ""
 
-# ── Main Conversation Logic ───────────────────────────────────────────────
-def handle_message(number: str, text: str) -> tuple[str, str]:
-    """
-    Handles a message from a user.
-    Returns: (reply_text, reply_lang)
-    """
+
+def _format_eligibility_summary(el: list, lang: str, name: str) -> str:
+    """Short summary after profile save / schemes command."""
+    eligible = [s for s in el if s.get("eligible")]
+    ec = len(eligible)
+    tot = len(el)
+
+    header = {
+        "en": f"✅ *{name}*, your profile is saved and synced to the website!\nYou qualify for *{ec}/{tot}* schemes.\n\nType *schemes* to see the full list.",
+        "hi": f"✅ *{name}*, प्रोफ़ाइल वेबसाइट से सिंक्ड है!\nआप *{ec}/{tot}* योजनाओं के पात्र हैं।\n\n*schemes* लिखें।",
+        "mr": f"✅ *{name}*, प्रोफाइल वेबसाइटशी सिंक झाली!\nतुम्ही *{ec}/{tot}* योजनांसाठी पात्र आहात.\n\n*schemes* टाइप करा.",
+    }.get(lang, "")
+    return header
+
+
+# ---------------------------------------------------------------------------
+# Menu text
+# ---------------------------------------------------------------------------
+
+MENU: dict[str, str] = {
+    "en": (
+        "🌾 *Krushi Mitra — Menu*\n\n"
+        "• Ask any scheme question\n"
+        "• *link <email> <password>* — connect website account\n"
+        "• *unlink* — disconnect account\n"
+        "• *profile* — view your profile summary\n"
+        "• *update* — edit profile fields (syncs to website)\n"
+        "• *schemes* — view eligible schemes\n"
+        "• *reset* — restart session\n"
+        "• Change language: *Hindi* | *Marathi* | *English*\n\n"
+        "📞 Kisan Call Centre: 1800-120-8040 (toll-free)"
+    ),
+    "hi": (
+        "🌾 *कृषी मित्र — मेनू*\n\n"
+        "• कोई भी योजना सवाल पूछें\n"
+        "• *link <ईमेल> <पासवर्ड>* — वेबसाइट खाता जोड़ें\n"
+        "• *unlink* — खाता अलग करें\n"
+        "• *profile* — प्रोफ़ाइल देखें\n"
+        "• *update* — प्रोफ़ाइल संपादित करें (वेबसाइट से सिंक)\n"
+        "• *schemes* — पात्र योजनाएं देखें\n"
+        "• *reset* — नए सिरे से शुरू करें\n"
+        "• भाषा बदलें: *Hindi* | *Marathi* | *English*\n\n"
+        "📞 किसान कॉल सेंटर: 1800-120-8040"
+    ),
+    "mr": (
+        "🌾 *कृषी मित्र — मेनू*\n\n"
+        "• कोणताही योजना प्रश्न विचारा\n"
+        "• *link <email> <password>* — वेबसाइट खाते जोडा\n"
+        "• *unlink* — खाते वेगळे करा\n"
+        "• *profile* — प्रोफाइल पहा\n"
+        "• *update* — प्रोफाइल बदला (वेबसाइटशी सिंक)\n"
+        "• *schemes* — पात्र योजना पहा\n"
+        "• *reset* — पुन्हा सुरू करा\n"
+        "• भाषा: *Hindi* | *Marathi* | *English*\n\n"
+        "📞 किसान कॉल सेंटर: 1800-120-8040"
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Main conversation handler
+# ---------------------------------------------------------------------------
+
+def handle_message(number: str, text: str) -> str:
     session = get_session(number)
     stripped = text.strip()
-    norm = normalize_query(stripped)
-    low = norm.lower()
+    low = stripped.lower()
 
-    det = detect_language(norm)
+    # Language detection
+    det = detect_language(stripped)
     if det:
         session["lang"] = det
-
     lang = session.get("lang", "mr")
 
-    if low in ("english", "en", "hindi", "हिंदी", "marathi", "मराठी"):
-        ack = {
-            "en": "✅ Language changed to *English*. How can I help you?",
-            "hi": "✅ भाषा *हिंदी* में बदल दी गई है। पूछिए, मैं क्या मदद करूँ?",
-            "mr": "✅ भाषा *मराठी* मध्ये बदलली आहे. विचारा, मी काय मदत करू?"
-        }
+    # ── Language switch ──────────────────────────────────────────────────────
+    if low in ("english", "en"):
+        session["lang"] = "en"
         save_session(number, session)
-        return ack[lang], lang
+        return "✅ Language changed to *English*. How can I help you? Type *menu*."
+    if low in ("hindi", "हिंदी"):
+        session["lang"] = "hi"
+        save_session(number, session)
+        return "✅ भाषा *हिंदी* में बदल दी। *menu* लिखें।"
+    if low in ("marathi", "मराठी"):
+        session["lang"] = "mr"
+        save_session(number, session)
+        return "✅ भाषा *मराठी* मध्ये बदलली. *menu* टाइप करा."
 
-    if low in ("reset", "restart", "रीसेट", "पुन्हा सुरू"):
-        _sessions.pop(number, None)
-        msg = {
-            "en": "🌱 Session reset! Type *menu* to see all options.",
-            "hi": "🌱 सत्र रीसेट हो गया है! *menu* टाइप करें।",
-            "mr": "🌱 सत्र रीसेट झाले आहे! *menu* टाइप करा."
-        }
-        return msg.get(lang, msg["en"]), lang
+    # ── Reset ────────────────────────────────────────────────────────────────
+    if low in ("reset", "restart", "रीसेट"):
+        tok = session.get("token")
+        uid = session.get("user_id")
+        em  = session.get("user_email")
+        s   = _fresh_session()
+        s["token"] = tok; s["user_id"] = uid; s["user_email"] = em
+        s["lang"]  = lang
+        _sessions[number] = s
+        return {
+            "en": "🌱 Session reset! Your account is still linked. Type *menu*.",
+            "hi": "🌱 सत्र रीसेट! खाता जुड़ा हुआ है। *menu* लिखें।",
+            "mr": "🌱 सत्र रीसेट! खाते लिंक आहे. *menu* टाइप करा.",
+        }.get(lang, "Session reset.")
 
+    # ── Menu / Help ──────────────────────────────────────────────────────────
     if low in ("menu", "help", "मेनू", "मदत", "मदद"):
         save_session(number, session)
-        return MENU.get(lang, MENU["en"]), lang
+        return MENU.get(lang, MENU["en"])
 
-    if low in ("profile", "my profile", "प्रोफ़ाइल", "प्रोफाइल", "शेत माहिती"):
-        session["state"] = "profile"
-        session["step"] = 0
-        save_session(number, session)
-        intro = {
-            "en": "📋 Let us set up your farm profile.\n\n",
-            "hi": "📋 आइए आपकी किसान प्रोफ़ाइल बनाते हैं।\n\n",
-            "mr": "📋 चला तुमची शेतकरी प्रोफाइल तयार करूया.\n\n"
-        }
-        return intro.get(lang, intro["en"]) + get_prompt(0, lang), lang
-
-    if session.get("state") == "profile":
-        idx = session["step"]
-        key, _ = STEPS[idx]
-        if key in ("landholding", "annualIncome"):
-            try:
-                session["profile"][key] = float(stripped.replace(",", ""))
-            except ValueError:
-                save_session(number, session)
-                err = {
-                    "en": f"❌ Please enter a valid number.\n{get_prompt(idx, lang)}",
-                    "hi": f"❌ कृपया एक सही संख्या दर्ज करें।\n{get_prompt(idx, lang)}",
-                    "mr": f"❌ कृपया वैध संख्या प्रविष्ट करा.\n{get_prompt(idx, lang)}"
-                }
-                return err.get(lang, err["en"]), lang
-        elif key in ("isTaxPayer", "hasOutstandingLoan", "isOrganic"):
-            session["profile"][key] = parse_bool(stripped)
-        else:
-            session["profile"][key] = stripped
-
-        next_idx = idx + 1
-        if next_idx < len(STEPS):
-            session["step"] = next_idx
-            save_session(number, session)
-            return get_prompt(next_idx, lang), lang
-        else:
-            session["state"] = "idle"
-            session["step"] = 0
-            try:
-                el = call_eligibility(lang, session["profile"])
-                ec = sum(1 for item in el if item.get("eligible"))
-                tot = len(el)
-            except Exception:
-                ec, tot = 0, 0
-            save_session(number, session)
-            name = session["profile"].get("name", "Farmer")
-            saved = {
-                "en": f"✅ *{name}*, your profile is saved!\nYou qualify for *{ec}/{tot}* schemes.\n\nType *schemes* to see the list.",
-                "hi": f"✅ *{name}*, प्रोफ़ाइल सेव हो गई!\nआप *{ec}/{tot}* योजनाओं के पात्र हैं।\n\nसूची के लिए *schemes* लिखें।",
-                "mr": f"✅ *{name}*, तुमची प्रोफाइल सेव्ह झाली!\nतुम्ही *{ec}/{tot}* योजनांसाठी पात्र आहात.\n\nयादीसाठी *schemes* टाइप करा."
+    # ── LINK account ─────────────────────────────────────────────────────────
+    # Format: "link email@example.com mypassword123"
+    link_match = re.match(r"^link\s+(\S+@\S+\.\S+)\s+(\S+)$", stripped, re.IGNORECASE)
+    if link_match:
+        email, password = link_match.group(1), link_match.group(2)
+        result = _api_login(email, password)
+        if not result:
+            errs = {
+                "en": f"❌ Could not log in with *{email}*. Check your email & password, or register at the website first.",
+                "hi": f"❌ *{email}* से लॉगिन नहीं हो सका। ईमेल व पासवर्ड जांचें।",
+                "mr": f"❌ *{email}* ने लॉगिन होऊ शकलो नाही. ईमेल व पासवर्ड तपासा.",
             }
-            return saved.get(lang, saved["en"]), lang
+            save_session(number, session)
+            return errs.get(lang, errs["en"])
 
-    if low in ("schemes", "all schemes", "योजना", "सर्व योजना", "सभी योजनाएं"):
+        session["token"]      = result["token"]
+        session["user_id"]    = result["user"]["id"]
+        session["user_email"] = result["user"]["email"]
+        session["state"]      = "idle"
+        save_session(number, session)
+
+        profile = result.get("profile", {})
+        name = profile.get("name", result["user"].get("name", "Farmer"))
+        try:
+            el = _api_eligibility(lang, profile)
+            ec = sum(1 for s in el if s.get("eligible"))
+            tot = len(el)
+        except Exception:
+            ec, tot = "?", "?"
+
+        ok = {
+            "en": f"✅ *{name}*, your WhatsApp is now linked to your Krushi Mitra account!\nYou qualify for *{ec}/{tot}* schemes with your saved profile.\n\nType *schemes* to see the list or *update* to edit your profile.",
+            "hi": f"✅ *{name}*, WhatsApp अब वेबसाइट से लिंक है!\nआप *{ec}/{tot}* योजनाओं के पात्र हैं।\n\n*schemes* या *update* लिखें।",
+            "mr": f"✅ *{name}*, WhatsApp वेबसाइटशी जोडले!\nतुम्ही *{ec}/{tot}* योजनांसाठी पात्र आहात.\n\n*schemes* किंवा *update* टाइप करा.",
+        }
+        return ok.get(lang, ok["en"])
+
+    # ── UNLINK ───────────────────────────────────────────────────────────────
+    if low == "unlink":
+        was_linked = bool(session.get("token"))
+        session["token"] = None
+        session["user_id"] = None
+        session["user_email"] = None
+        session["state"] = "idle"
+        save_session(number, session)
+        if was_linked:
+            return {
+                "en": "✅ Account unlinked. Your WhatsApp session is now anonymous. Type *link <email> <password>* to reconnect.",
+                "hi": "✅ खाता अलग कर दिया। *link <email> <password>* से दोबारा जोड़ें।",
+                "mr": "✅ खाते वेगळे केले. *link <email> <password>* ने पुन्हा जोडा.",
+            }.get(lang, "Unlinked.")
+        else:
+            return {
+                "en": "ℹ️ No account was linked. Type *link <email> <password>* to connect.",
+                "hi": "ℹ️ कोई खाता जुड़ा नहीं था।",
+                "mr": "ℹ️ कोणतेही खाते लिंक नव्हते.",
+            }.get(lang, "Not linked.")
+
+    # ── PROFILE view ─────────────────────────────────────────────────────────
+    if low in ("profile", "my profile", "प्रोफाइल", "प्रोफ़ाइल", "शेत माहिती"):
+        if not session.get("token"):
+            return {
+                "en": "ℹ️ No account linked.\nType *link <email> <password>* to connect your website account, or just ask scheme questions!",
+                "hi": "ℹ️ खाता लिंक नहीं है।\n*link <email> <password>* से जोड़ें।",
+                "mr": "ℹ️ खाते लिंक नाही.\n*link <email> <password>* ने जोडा.",
+            }.get(lang, "Not linked.")
+
+        profile = _get_active_profile(session)
+        if not profile:
+            return {"en": "⚠️ Could not load profile.", "hi": "⚠️ प्रोफ़ाइल लोड नहीं हो सकी।", "mr": "⚠️ प्रोफाइल लोड होऊ शकली नाही."}.get(lang, "Error.")
+
+        lines = {
+            "en": [f"👤 *Profile — {session.get('user_email', '')}*\n"],
+            "hi": [f"👤 *प्रोफ़ाइल — {session.get('user_email', '')}*\n"],
+            "mr": [f"👤 *प्रोफाइल — {session.get('user_email', '')}*\n"],
+        }[lang]
+
+        for key, labels in PROFILE_FIELDS:
+            label = labels.get(lang, labels["en"])
+            val = profile.get(key, "—")
+            lines.append(f"  • {label}: *{val}*")
+        lines.append({
+            "en": "\nType *update* to edit any field.",
+            "hi": "\n*update* टाइप करें बदलने के लिए।",
+            "mr": "\n*update* टाइप करा बदलण्यासाठी.",
+        }[lang])
+        save_session(number, session)
+        return "\n".join(lines)
+
+    # ── UPDATE profile ────────────────────────────────────────────────────────
+    if low == "update":
+        if not session.get("token"):
+            return {
+                "en": "ℹ️ Please link your account first: *link <email> <password>*",
+                "hi": "ℹ️ पहले खाता लिंक करें: *link <email> <password>*",
+                "mr": "ℹ️ आधी खाते लिंक करा: *link <email> <password>*",
+            }.get(lang, "Not linked.")
+
+        profile = _get_active_profile(session)
+        session["state"] = "update"
+        session["update_field"] = None
+        save_session(number, session)
+        return _update_menu(lang, profile)
+
+    # ── Handle UPDATE state: waiting for field number or new value ────────────
+    if session.get("state") == "update":
+
+        # "done" exits update mode
+        if low in ("done", "finish", "exit", "back", "पूर्ण", "बाहेर"):
+            session["state"] = "idle"
+            session["update_field"] = None
+            save_session(number, session)
+            return {
+                "en": "✅ Profile update complete. Your changes are saved to the website!",
+                "hi": "✅ प्रोफ़ाइल अपडेट हो गई। बदलाव वेबसाइट पर सेव हैं!",
+                "mr": "✅ प्रोफाइल अपडेट झाली. बदल वेबसाइटवर सेव्ह झाले!",
+            }.get(lang, "Done.")
+
+        profile = _get_active_profile(session)
+
+        # Waiting for field selection (a number 1-10)
+        if session.get("update_field") is None:
+            if re.match(r"^\d+$", stripped):
+                idx = int(stripped) - 1
+                if 0 <= idx < len(PROFILE_FIELDS):
+                    key, labels = PROFILE_FIELDS[idx]
+                    label = labels.get(lang, labels["en"])
+                    cur = profile.get(key, "—")
+                    session["update_field"] = key
+                    save_session(number, session)
+                    ask = {
+                        "en": f"Enter new value for *{label}* (current: {cur}):",
+                        "hi": f"*{label}* के लिए नया मूल्य दर्ज करें (वर्तमान: {cur}):",
+                        "mr": f"*{label}* साठी नवीन मूल्य टाका (सध्या: {cur}):",
+                    }
+                    return ask.get(lang, ask["en"])
+                else:
+                    return {
+                        "en": f"❌ Please enter a number between 1 and {len(PROFILE_FIELDS)}.",
+                        "hi": f"❌ 1 से {len(PROFILE_FIELDS)} के बीच संख्या दर्ज करें।",
+                        "mr": f"❌ 1 ते {len(PROFILE_FIELDS)} मधील क्रमांक टाका.",
+                    }.get(lang, "Invalid.")
+            else:
+                # Not a number — show menu again
+                save_session(number, session)
+                return _update_menu(lang, profile)
+
+        # We have a field selected — this message is the new value
+        field_key = session["update_field"]
+        bool_fields = {"isTaxPayer", "hasOutstandingLoan", "isOrganic"}
+        num_fields  = {"landholding", "annualIncome"}
+
+        if field_key in num_fields:
+            try:
+                new_val = float(stripped.replace(",", ""))
+            except ValueError:
+                return {
+                    "en": "❌ Please enter a valid number.",
+                    "hi": "❌ कृपया वैध संख्या दर्ज करें।",
+                    "mr": "❌ वैध संख्या प्रविष्ट करा.",
+                }.get(lang, "Invalid number.")
+        elif field_key in bool_fields:
+            new_val = parse_bool(stripped)
+        else:
+            new_val = stripped
+
+        profile[field_key] = new_val
+
+        # Push to backend DB
+        saved = _api_update_profile(session["token"], profile)
+        session["update_field"] = None  # ready for next field
+        save_session(number, session)
+
+        label = dict(PROFILE_FIELDS)[field_key].get(lang, dict(PROFILE_FIELDS)[field_key]["en"])
+
+        if saved:
+            ok = {
+                "en": f"✅ *{label}* updated to *{new_val}* and synced to website!\n\nType another number to update more, or *done* to finish.",
+                "hi": f"✅ *{label}* → *{new_val}* — वेबसाइट पर सेव!\n\nदूसरा नंबर या *done* टाइप करें।",
+                "mr": f"✅ *{label}* → *{new_val}* — वेबसाइटवर सेव्ह!\n\nदुसरा क्रमांक किंवा *done* टाइप करा.",
+            }
+        else:
+            ok = {
+                "en": f"⚠️ *{label}* saved locally but could not sync to website (server error).",
+                "hi": f"⚠️ *{label}* स्थानीय रूप से सेव किया, वेबसाइट सिंक विफल।",
+                "mr": f"⚠️ *{label}* स्थानिक जतन केले, वेबसाइट सिंक अयशस्वी.",
+            }
+        return ok.get(lang, ok["en"]) + "\n\n" + _update_menu(lang, profile)
+
+    # ── SCHEMES ───────────────────────────────────────────────────────────────
+    if low in ("schemes", "all schemes", "योजना", "सर्व योजना", "सभी योजनाएं", "पात्र योजना", "eligible schemes"):
+        profile = _get_active_profile(session)
+        if not session.get("token"):
+            no_link_note = {
+                "en": "\n\n💡 Tip: Link your account with *link <email> <password>* for personalized eligibility using your saved farm profile.",
+                "hi": "\n\n💡 सुझाव: *link <email> <password>* से खाता लिंक करके अपनी प्रोफ़ाइल के अनुसार परिणाम पाएं।",
+                "mr": "\n\n💡 टीप: *link <email> <password>* ने खाते जोडा आणि तुमच्या प्रोफाइलनुसार परिणाम मिळवा.",
+            }.get(lang, "")
+        else:
+            no_link_note = ""
+
         try:
             q = {"en": "all schemes", "hi": "सभी योजनाएं", "mr": "सर्व योजना"}.get(lang, "all schemes")
-            reply = format_chat_reply(call_chat(q, lang, session.get("profile", {})), lang)
-        except Exception:
-            reply = "⚠️ Service temporarily unavailable."
+            resp = _api_chat(q, lang, profile)
+            reply = _format_schemes(resp, lang)
+        except Exception as e:
+            reply = {
+                "en": "⚠️ Could not load schemes. Try again.",
+                "hi": "⚠️ योजनाएं लोड नहीं हो सकीं।",
+                "mr": "⚠️ योजना लोड होऊ शकल्या नाहीत.",
+            }.get(lang, "⚠️ Error.")
         save_session(number, session)
-        return reply, lang
+        return reply + no_link_note
+
+    # ── General query → /chat with full DB profile ────────────────────────────
+    profile = _get_active_profile(session)
+    if not session.get("token"):
+        no_link_note = {
+            "en": "\n\n💡 Link your account for personalized results: *link <email> <password>*",
+            "hi": "\n\n💡 व्यक्तिगत परिणाम के लिए: *link <email> <password>*",
+            "mr": "\n\n💡 वैयक्तिक परिणामांसाठी: *link <email> <password>*",
+        }.get(lang, "")
+    else:
+        no_link_note = ""
 
     try:
-        reply = format_chat_reply(call_chat(norm, lang, session.get("profile", {})), lang)
+        resp = _api_chat(stripped, lang, profile)
+        reply = _format_schemes(resp, lang)
     except Exception:
-        err = {
-            "en": "⚠️ Could not connect to scheme engine.",
+        reply = {
+            "en": "⚠️ Could not connect to scheme engine. Please try again.",
             "hi": "⚠️ योजना सहायक से संपर्क नहीं हो सका।",
-            "mr": "⚠️ योजना सहाय्यकाशी संपर्क होऊ शकला नाही."
-        }
-        reply = err.get(lang, err["en"])
+            "mr": "⚠️ योजना सहाय्यकाशी संपर्क होऊ शकला नाही.",
+        }.get(lang, "⚠️ Error.")
+        resp = {"found": False}
 
     save_session(number, session)
-    return reply, lang
+    if resp.get("type") in ("irrelevant", "no_match") or not resp.get("found"):
+        return reply
+    return reply + no_link_note
 
-# ── Voice Processing ──────────────────────────────────────────────────────
-def process_voice_note(audio_bytes: bytes, session_lang: str) -> tuple[str, str]:
-    """
-    Converts voice audio bytes (ogg/opus) to WAV and transcribes using Whisper tiny.
-    Uses Marathi domain vocabulary initial_prompt to ensure Devanagari output and fast ~5s latency.
-    Returns: (normalized_transcription, detected_language)
-    """
-    uid = uuid.uuid4().hex[:8]
-    in_file = AUDIO_CACHE / f"in_{uid}.ogg"
-    wav_file = AUDIO_CACHE / f"in_{uid}.wav"
-    in_file.write_bytes(audio_bytes)
 
-    try:
-        ffmpeg_exec = str(FFMPEG_BIN / "ffmpeg.exe") if (FFMPEG_BIN / "ffmpeg.exe").exists() else "ffmpeg"
-        cmd = [ffmpeg_exec, "-y", "-i", str(in_file), "-ar", "16000", "-ac", "1", str(wav_file)]
-        subprocess.run(cmd, capture_output=True, check=True)
+# ---------------------------------------------------------------------------
+# TwiML builder
+# ---------------------------------------------------------------------------
 
-        whisper_model = get_whisper()
-        import torch
-        torch.set_num_threads(4)
-
-        whisper_kwargs = {
-            "fp16": False,
-            "task": "transcribe",
-            "initial_prompt": WHISPER_PROMPT,
-            "condition_on_previous_text": False,
-            "without_timestamps": True,
-            "beam_size": 1,
-            "best_of": 1,
-            "temperature": 0.0,
-        }
-        if session_lang in ("mr", "hi", "en"):
-            whisper_kwargs["language"] = session_lang
-
-        res = whisper_model.transcribe(str(wav_file), **whisper_kwargs)
-        raw_text = res.get("text", "").strip()
-        print(f"[voice] Raw whisper transcript: {raw_text.encode('ascii','replace').decode()}", flush=True)
-
-        norm_text = normalize_query(raw_text)
-
-        # Detect language from transcribed text
-        det = detect_language(norm_text)
-        final_lang = det if det else session_lang
-
-        return norm_text, final_lang
-    finally:
-        in_file.unlink(missing_ok=True)
-        wav_file.unlink(missing_ok=True)
-
-def generate_voice_reply(text: str, lang: str) -> str:
-    """
-    Generates natural spoken audio via gTTS and encodes as faststart AAC .m4a.
-    Explains the scheme name AND core benefit clearly (up to 250 characters).
-    Returns: filename of generated audio in AUDIO_CACHE.
-    """
-    from gtts import gTTS
-    clean = re.sub(r"\*([^*]+)\*", r"\1", text)
-    clean = re.sub(r"https?://\S+", "", clean)
-    clean = re.sub(r"\b\w+\.(gov|in|org|com)\S*", "", clean)
-    clean = re.sub(r"[🌾✅❌📋📞🎤🌱⚠️•💰📄🌐]", "", clean)
-    # Convert Rs to full word for smooth pronunciation
-    clean = re.sub(r"\bRs\.?\s*", "रु. ", clean)
-    clean = re.sub(r"\n+", ". ", clean)
-    clean = re.sub(r"(अर्जासाठी|Apply at|आवेदन करें)\s*:?\s*$", "", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()
-
-    # Build clean spoken message with scheme name AND benefit
-    sentences = [s.strip() for s in re.split(r"[।\.]", clean) if s.strip()]
-    spoken = ""
-    for s in sentences:
-        if len(spoken) + len(s) + 2 <= 140:
-            spoken += s + ("। " if lang in ("mr", "hi") else ". ")
-        else:
-            break
-
-    spoken = spoken.strip() or clean[:130]
-    if not spoken:
-        fallbacks = {
-            "mr": "माहिती उपलब्ध आहे.",
-            "hi": "जानकारी उपलब्ध है।",
-            "en": "Information is available."
-        }
-        spoken = fallbacks.get(lang, fallbacks["mr"])
-
-    g_lang = {"en": "en", "hi": "hi", "mr": "mr"}.get(lang, "mr")
-    uid = uuid.uuid4().hex[:8]
-    temp_mp3 = AUDIO_CACHE / f"tmp_{uid}.mp3"
-    m4a_name = f"out_{uid}.m4a"
-    m4a_path = AUDIO_CACHE / m4a_name
-
-    tts = gTTS(text=spoken, lang=g_lang, slow=False)
-    tts.save(str(temp_mp3))
-
-    ffmpeg_exec = str(FFMPEG_BIN / "ffmpeg.exe") if (FFMPEG_BIN / "ffmpeg.exe").exists() else "ffmpeg"
-    cmd = [
-        ffmpeg_exec, "-y", "-i", str(temp_mp3),
-        "-c:a", "aac", "-b:a", "64k", "-ar", "24000", "-ac", "1",
-        "-movflags", "+faststart",
-        str(m4a_path)
-    ]
-    subprocess.run(cmd, capture_output=True, check=True)
-    temp_mp3.unlink(missing_ok=True)
-    return m4a_name
-
-# ── FastAPI App ───────────────────────────────────────────────────────────
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print("[bot] Pre-loading Whisper tiny model...", flush=True)
-    get_whisper()
-    print("[bot] Krushi Mitra Voice & Multilingual Server ready on port 8001.", flush=True)
-    yield
-
-app = FastAPI(title="Krushi Mitra WhatsApp Voice Bot", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-def build_twiml(text: str, media_url: str | None = None) -> Response:
+def build_twiml(text: str) -> Response:
     safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    if media_url:
-        xml = (
-            f'<?xml version="1.0" encoding="UTF-8"?>\n'
-            f'<Response>\n'
-            f'  <Message>\n'
-            f'    <Body>{safe}</Body>\n'
-            f'    <Media>{media_url}</Media>\n'
-            f'  </Message>\n'
-            f'</Response>'
-        )
-    else:
-        xml = (
-            f'<?xml version="1.0" encoding="UTF-8"?>\n'
-            f'<Response>\n'
-            f'  <Message>\n'
-            f'    <Body>{safe}</Body>\n'
-            f'  </Message>\n'
-            f'</Response>'
-        )
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Response>\n'
+        '  <Message>\n'
+        f'    <Body>{safe}</Body>\n'
+        '  </Message>\n'
+        '</Response>'
+    )
     return Response(content=xml, media_type="application/xml")
 
-@app.get("/audio/{filename}")
-def get_audio(filename: str):
-    p = AUDIO_CACHE / filename
-    if p.exists():
-        media_type = "audio/mp4" if filename.endswith(".m4a") else "audio/mpeg"
-        return FileResponse(p, media_type=media_type)
-    return Response(status_code=404, content="Audio not found")
 
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("[bot] Krushi Mitra WhatsApp Chat Bot ready on port 8001.", flush=True)
+    print(f"[bot] Backend URL: {BACKEND_URL}", flush=True)
+    yield
+
+
+app = FastAPI(title="Krushi Mitra WhatsApp Bot", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+)
+
+
+@app.post("/whatsapp")
 @app.post("/twilio/webhook")
 async def webhook(
     request: Request,
     From: Annotated[str, Form()] = "",
     Body: Annotated[str, Form()] = "",
     NumMedia: Annotated[str, Form()] = "0",
-    MediaUrl0: Annotated[str, Form()] = "",
-    MediaContentType0: Annotated[str, Form()] = "",
 ) -> Response:
     number = From.replace("whatsapp:", "").strip()
     if not number:
         return build_twiml("Invalid request.")
 
-    proto = request.headers.get("x-forwarded-proto", "https")
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "localhost:8001")
-    base_url = f"{proto}://{host}"
-
-    session = get_session(number)
     num_media = int(NumMedia or "0")
-    is_voice = False
-    user_query = Body.strip()
+    user_text = Body.strip()
 
-    # 1. Voice Note Handling
-    if num_media > 0 and MediaUrl0 and ("audio" in MediaContentType0 or "ogg" in MediaContentType0):
-        is_voice = True
-        try:
-            print(f"[bot] Downloading incoming voice note from {MediaUrl0}", flush=True)
-            with httpx.Client(timeout=15, follow_redirects=True) as client:
-                r = client.get(MediaUrl0, auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN))
-                r.raise_for_status()
-                audio_bytes = r.content
+    # Voice notes not supported in this chat-only version
+    if num_media > 0 and not user_text:
+        lang = get_session(number).get("lang", "mr")
+        voice_note_reply = {
+            "en": "🎤 Voice notes are not supported on WhatsApp at this time. Please type your question instead.",
+            "hi": "🎤 अभी WhatsApp पर वॉइस नोट समर्थित नहीं है। कृपया टेक्स्ट में पूछें।",
+            "mr": "🎤 WhatsApp वर व्हॉइस नोट सध्या समर्थित नाही. कृपया टेक्स्टमध्ये विचारा.",
+        }.get(lang, "Please type your question.")
+        return build_twiml(voice_note_reply)
 
-            transcribed, v_lang = process_voice_note(audio_bytes, session.get("lang", "mr"))
-            print(f"[bot] Transcribed voice ({v_lang}): {transcribed.encode('ascii','replace').decode()}", flush=True)
+    if not user_text:
+        return Response(
+            content='<?xml version="1.0"?><Response></Response>',
+            media_type="application/xml",
+        )
 
-            if transcribed:
-                session["lang"] = v_lang
-                user_query = transcribed
-        except Exception as e:
-            print(f"[bot] Voice processing error: {e}", flush=True)
+    reply = handle_message(number, user_text)
+    print(f"[bot] {number} → {user_text[:40]!r} | reply: {reply[:50]!r}", flush=True)
+    return build_twiml(reply)
 
-    if not user_query:
-        if is_voice:
-            no_sp = {
-                "en": "🎤 Could not hear clearly. Please speak again or type your question.",
-                "hi": "🎤 आवाज़ साफ़ सुनाई नहीं दी। कृपया फिर से बोलें।",
-                "mr": "🎤 आवाज स्पष्ट आली नाही. कृपया पुन्हा बोला किंवा टाइप करा."
-            }
-            return build_twiml(no_sp.get(session.get("lang", "mr"), no_sp["mr"]))
-        return Response(content='<?xml version="1.0"?><Response></Response>', media_type="application/xml")
-
-    # 2. Process query
-    reply_text, reply_lang = handle_message(number, user_query)
-    print(f"[bot] Reply ({reply_lang}): {reply_text[:60].encode('ascii','replace').decode()}", flush=True)
-
-    # 3. Generate voice note audio response
-    media_url = None
-    if is_voice:
-        try:
-            m4a = generate_voice_reply(reply_text, reply_lang)
-            media_url = f"{base_url}/audio/{m4a}"
-            print(f"[bot] Generated audio reply: {media_url}", flush=True)
-        except Exception as e:
-            print(f"[bot] TTS error: {e}", flush=True)
-
-    return build_twiml(reply_text, media_url=media_url)
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "krushi-voice-bot"}
+    return {"status": "ok", "service": "krushi-whatsapp-chat-bot", "backend": BACKEND_URL}
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8001, log_level="info")

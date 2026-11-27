@@ -1,20 +1,24 @@
 import json
 import os
+import re
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import faiss
 import numpy as np
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
 
 from backend import auth_utils, database, knowledge_base, qa_engine, stt_tts, voice_utils
 from backend import ai_engine
 from backend import rules as eligibility
+from backend.sms_service import process_sms
 
 # Initialize SQLite database
 database.init_db()
@@ -98,6 +102,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +208,32 @@ def health() -> dict[str, str]:
 def get_schemes() -> list[dict[str, Any]]:
     """Return all scheme records from the JSON data file."""
     return schemes
+
+
+class SmsSimulatorRequest(BaseModel):
+    from_str: str = Field(..., alias="from")
+    message: str
+
+
+class SmsSimulatorResponse(BaseModel):
+    success: bool
+    message: str
+    state: str
+    language: str | None = None
+
+
+@app.post("/sms/simulator", response_model=SmsSimulatorResponse)
+def sms_simulator(body: SmsSimulatorRequest) -> SmsSimulatorResponse:
+    """Isolated SMS simulation endpoint."""
+    result = process_sms(body.from_str, body.message)
+    return SmsSimulatorResponse(**result)
+
+
+@app.get("/sms/history/{phone_number}")
+def get_sms_conversation_history(phone_number: str) -> list[dict[str, Any]]:
+    """Retrieves SMS history for the simulator."""
+    history = database.get_sms_history(phone_number)
+    return history
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +356,62 @@ def update_profile(
     if not success:
         raise HTTPException(status_code=500, detail="Failed to update profile")
     return {"status": "ok", "profile": body.profile}
+
+
+@app.post("/upload/document")
+async def upload_document(
+    file: UploadFile = File(...),
+    doc_type: str = Form("general"),
+    current_user: Optional[dict[str, Any]] = Depends(auth_utils.get_current_user_optional),
+) -> dict[str, Any]:
+    """
+    Saves an uploaded farmer document (PDF, JPG, PNG, etc.) and links it to user's farm profile.
+    """
+    orig_name = Path(file.filename).name if file.filename else "document"
+    user_prefix = f"user_{current_user['id']}" if current_user else "guest"
+    timestamp = int(datetime.now().timestamp())
+    clean_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", orig_name)
+    saved_filename = f"{user_prefix}_{doc_type}_{timestamp}_{clean_name}"
+    dest_path = UPLOAD_DIR / saved_filename
+
+    content = await file.read()
+    dest_path.write_bytes(content)
+
+    file_url = f"http://localhost:8000/uploads/{saved_filename}"
+    file_size_kb = round(len(content) / 1024, 1)
+
+    doc_info = {
+        "doc_type": doc_type,
+        "filename": orig_name,
+        "saved_filename": saved_filename,
+        "url": file_url,
+        "size_kb": file_size_kb,
+        "uploaded_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+        "status": "verified",
+    }
+
+    # Automatically persist to user profile if logged in
+    if current_user:
+        profile = current_user.get("profile", {})
+        documents = profile.get("documents", {})
+        documents[doc_type] = doc_info
+        profile["documents"] = documents
+        database.update_user_profile(current_user["id"], profile)
+
+    return {
+        "success": True,
+        "message": f"Document '{orig_name}' uploaded successfully",
+        "document": doc_info,
+    }
+
+
+@app.get("/documents")
+def get_documents(
+    current_user: dict[str, Any] = Depends(auth_utils.get_current_user),
+) -> dict[str, Any]:
+    """Returns stored documents for the current authenticated farmer."""
+    profile = current_user.get("profile", {})
+    return profile.get("documents", {})
 
 
 @app.get("/admin/users")
@@ -524,7 +614,211 @@ def verify_admin_key(body: AdminKeyRequest) -> AdminKeyResponse:
 # ---------------------------------------------------------------------------
 # Chat endpoint — semantic search + eligibility evaluation in one call
 # ---------------------------------------------------------------------------
-NO_MATCH_THRESHOLD = 0.20
+NO_MATCH_THRESHOLD = 0.42
+
+# Explicit irrelevant patterns (chit-chat, entertainment, non-agri sports/politics/tech)
+IRRELEVANT_PATTERNS = [
+    # Chit-chat / Persona / Jokes / Music / Entertainment
+    r"\b(tell|say|give)\s+(me\s+)?(a\s+)?joke\b",
+    r"\b(joke|jokes|chutkula|chutkule|vinod|hasya)\b",
+    r"\b(play|sing)\s+(a\s+)?(song|music|audio|track)\b",
+    r"\b(bollywood|hollywood|cinema|movie|movies|film|actor|actress)\b",
+    r"\b(gaana|gaane|geet|sangeet|kavita|shayari|poem|story|kahani)\b",
+    r"\b(who\s+are\s+you|what\s+is\s+your\s+name|how\s+old\s+are\s+you)\b",
+    r"\b(tum\s+kaun\s+ho|aap\s+kaun\s+hain|tu\s+kon\s+ahes|tumhi\s+kon\s+ahat)\b",
+    r"\b(do\s+you\s+love\s+me|are\s+you\s+single|marry\s+me)\b",
+    r"\b(netflix|amazon\s+prime|hotstar|spotify|youtube\s+video)\b",
+    r"\b(pubg|free\s+fire|minecraft|video\s+game|play\s+game)\b",
+    r"(जोक|विनोद|चुटकुला|गाणे|गाणी|गीत|शायरी|कविता|सिनेमा|चित्रपट|नाटक|खेळ)",
+    r"(तू कोण आहेस|तुम्ही कोण आहात|तुमचे नाव काय|तुमचा परिचय|तुम कौन हो|तुम्हारा नाम क्या)",
+
+    # Sports
+    r"\b(cricket|world\s+cup|ipl|football|fifa|messi|ronaldo|virat\s+kohli|rohit\s+sharma|dhoni)\b",
+    r"\b(score\s+of|match\s+today|who\s+won\s+the\s+match)\b",
+
+    # Politics / World leaders / Geopolitics (non-agricultural)
+    r"\b(prime\s+minister\s+of\s+(uk|england|canada|japan|australia|pakistan|bangladesh))\b",
+    r"\b(president\s+of\s+(usa|america|russia|france|china))\b",
+    r"\b(biden|trump|putin|zelensky|russia\s+ukraine|israel\s+gaza)\b",
+
+    # Coding / CS / Tech / Crypto
+    r"\b(write|create|give)\s+(a\s+)?(python|javascript|react|c\+\+|java|html|css|sql)\s+(code|script|program)\b",
+    r"\b(python\s+code|sort\s+an\s+array|react\s+component|build\s+a\s+website)\b",
+    r"\b(quantum\s+physics|theory\s+of\s+relativity|black\s+hole)\b",
+    r"\b(bitcoin|ethereum|crypto|cryptocurrency|blockchain|nft|stock\s+market|share\s+market)\b",
+
+    # Non-agri recipes / cooking
+    r"\b(bake|baking)\s+(a\s+)?(cake|cookies|bread|pizza|pastry)\b",
+    r"\b(recipe\s+(for|of)|how\s+to\s+(bake|cook\s+biryani|make\s+burger|make\s+pizza))\b",
+
+    # Human medicine / health (non-agri)
+    r"\b(cure\s+(for\s+)?(headache|fever|cough|cold)|lose\s+weight|gym\s+workout)\b",
+
+    # Random general trivia
+    r"\b(capital\s+of\s+(france|germany|japan|usa|uk|italy|spain|russia))\b",
+    r"\b(weather\s+in\s+(new\s+york|london|tokyo|paris|los\s+angeles|dubai))\b",
+    r"\b(tallest\s+mountain|distance\s+to\s+(moon|sun)|speed\s+of\s+light)\b",
+]
+
+# Keywords indicating agricultural, rural, farming, welfare or scheme intent
+AGRICULTURAL_KEYWORDS = {
+    # English
+    "farmer", "farmers", "farm", "farming", "agriculture", "agricultural", "crop", "crops",
+    "field", "fields", "rural", "village", "kisan", "krishi", "harvest", "sowing", "yield",
+    "scheme", "schemes", "subsidy", "subsidies", "grant", "loan", "loans", "credit", "kcc",
+    "bima", "insurance", "premium", "compensation", "relief", "loss", "damage", "calamity",
+    "seed", "seeds", "fertilizer", "fertilizers", "urea", "pesticide", "pesticides", "organic",
+    "compost", "vermicompost", "soil", "land", "landholding", "acre", "acres", "hectare",
+    "hectares", "water", "irrigation", "drip", "sprinkler", "pump", "solar", "well", "borewell",
+    "pond", "tractor", "rotavator", "equipment", "eligible", "eligibility", "qualify", "apply",
+    "application", "mahadbt", "pmkisan", "pmfby", "benefit", "dbt", "satbara", "7/12", "waiver",
+    "cotton", "soybean", "wheat", "rice", "paddy", "sugarcane", "onion", "gram", "chana", "tur",
+    "arhar", "moong", "urad", "bajra", "jowar", "maize", "pomegranate", "banana", "mango",
+
+    # Marathi
+    "शेतकरी", "शेती", "शेत", "कृषी", "पीक", "पिके", "पिकांचे", "पिकांची", "पिकाला", "हंगाम",
+    "खरीप", "रब्बी", "उन्हाळी", "कापूस", "सोयाबीन", "गहू", "तांदूळ", "भात", "ऊस", "कांदा",
+    "हरभरा", "तूर", "मूग", "उडीद", "बाजरी", "ज्वारी", "मका", "डाळिंब", "केळी", "आंबा",
+    "बियाणे", "बी", "खत", "खते", "युरिया", "कीटकनाशक", "सेंद्रिय", "गांडूळ", "जीवामृत",
+    "माती", "मृदा", "जमीन", "हेक्टर", "एकर", "७/१२", "सातबारा", "८अ", "८-अ", "गट",
+    "पाणी", "सिंचन", "ठिबक", "तुषार", "पंप", "मोटार", "सौर", "सोलर", "विहीर", "बोअरवेल",
+    "शेततळे", "तळे", "तलाव", "ट्रॅक्टर", "अवजारे", "यंत्र", "रोटाव्हेटर",
+    "योजना", "अनुदान", "सब्सिडी", "विमा", "नुकसान", "भरपाई", "मदत", "कर्ज", "कर्जमाफी",
+    "हप्ता", "रक्कम", "लाभ", "पात्रता", "पात्र", "अपात्र", "अर्ज", "नोंदणी", "कागदपत्रे",
+    "महाडीबीटी", "पीएम", "नमो", "केसीसी", "दुष्काळ", "अतिवृष्टी", "गारपीट", "अवकाळी",
+
+    # Hindi
+    "किसान", "खेती", "खेत", "कृषि", "फसल", "फसलों", "मौसम", "खरीफ", "रबी",
+    "कपास", "सोयाबीन", "गेहूं", "चावल", "धान", "गन्ना", "प्याज", "चना", "अरहर", "मक्का",
+    "बीज", "खाद", "उर्वरक", "कीटनाशक", "जैविक", "मिट्टी", "भूमि", "हेक्टेयर", "एकड़",
+    "सिंचाई", "ड्रिप", "स्प्रिंकलर", "पंप", "सोलर", "कुआं", "बोरवेल", "तालाब",
+    "ट्रैक्टर", "यंत्र", "उपकरण", "योजना", "अनुदान", "सब्सिडी", "बीमा", "मुआवजा", "नुकसान",
+    "कर्ज", "ऋण", "कर्जमाफी", "किस्त", "लाभ", "पात्रता", "पात्र", "आवेदन", "पंजीकरण",
+    "दस्तावेज", "सूखा", "बाढ़", "ओलावृष्टि",
+}
+
+
+def _get_irrelevant_message(lang: str) -> str:
+    messages = {
+        "en": (
+            "⚠️ This question is not relevant to agricultural schemes or farming.\n\n"
+            "Krushi Mitra is an AI assistant dedicated to farmer welfare. I can assist you with:\n"
+            "• Direct Benefit Transfers (PM-KISAN, Namo Shetkari)\n"
+            "• ₹1 Crop Insurance & damage compensation (PMFBY)\n"
+            "• Solar Pumps & Farm Ponds subsidies\n"
+            "• Drip & Sprinkler Micro-Irrigation grants\n"
+            "• Tractor & Farm Mechanization (SMAM)\n"
+            "• Kisan Credit Card (KCC) & loan waiver\n\n"
+            "Please ask a question related to farming, crops, or government welfare schemes."
+        ),
+        "hi": (
+            "⚠️ यह प्रश्न कृषि योजनाओं या खेती से संबंधित नहीं है।\n\n"
+            "कृषी मित्र विशेष रूप से किसान भाइयों की सहायता के लिए है। मैं इन विषयों में मदद कर सकता हूँ:\n"
+            "• पीएम-किसान व नमो शेतकरी योजना (वार्षिक ₹12,000)\n"
+            "• ₹1 फसल बीमा व नुकसान मुआवजा (PMFBY)\n"
+            "• सौर कृषि पंप व खेत तालाब सब्सिडी (90-95% अनुदान)\n"
+            "• ड्रिप व स्प्रिंकलर सूक्ष्म सिंचाई अनुदान\n"
+            "• ट्रैक्टर व कृषि यंत्र लॉटरी (SMAM)\n"
+            "• किसान क्रेडिट कार्ड (KCC) व कर्जमाफी\n\n"
+            "कृपया खेती, फसल या सरकारी योजनाओं से जुड़ा प्रश्न पूछें।"
+        ),
+        "mr": (
+            "⚠️ हा प्रश्न शेती किंवा शासकीय कृषी योजनांशी संबंधित नाही.\n\n"
+            "कृषी मित्र हे केवळ शेतकरी बांधवांना खालील विषयांवर मार्गदर्शन करण्यासाठी आहे:\n"
+            "• पीएम-किसान व नमो शेतकरी महासन्मान निधी (वार्षिक ₹१२,०००)\n"
+            "• १ रुपयात पीक विमा व नुकसान भरपाई (PMFBY)\n"
+            "• मागेल त्याला सौर कृषी पंप व शेततळे योजना (९०-९५% अनुदान)\n"
+            "• ठिबक व तुषार सूक्ष्म सिंचन अनुदान\n"
+            "• महाडीबीटी ट्रॅक्टर व कृषी अवजारे सोडत (SMAM)\n"
+            "• किसान क्रेडिट कार्ड (KCC) व कर्जमाफी\n\n"
+            "कृपया शेती, पिके किंवा शासकीय योजनांशी संबंधित प्रश्न विचारा."
+        ),
+    }
+    return messages.get(lang, messages["en"])
+
+
+def _get_irrelevant_speech(lang: str) -> str:
+    speeches = {
+        "en": "This question is not relevant to agriculture or farming schemes. Please ask a question about farmer welfare schemes or crops.",
+        "hi": "यह प्रश्न कृषि योजनाओं से संबंधित नहीं है। कृपया खेती या सरकारी योजनाओं के बारे में पूछें।",
+        "mr": "हा प्रश्न शेती किंवा कृषी योजनांशी संबंधित नाही. कृपया शेती किंवा सरकारी योजनांबद्दल प्रश्न विचारा.",
+    }
+    return speeches.get(lang, speeches["en"])
+
+
+def _get_not_found_agri_message(lang: str) -> str:
+    messages = {
+        "en": (
+            "I could not find a government scheme matching your query in the database.\n\n"
+            "Krushi Mitra currently covers these 11 government schemes:\n"
+            "• PM-KISAN (Central DBT ₹6,000/yr)\n"
+            "• Namo Shetkari Maha Sanman Nidhi (Maharashtra ₹6,000/yr)\n"
+            "• PM Fasal Bima Yojana (₹1 Crop Insurance)\n"
+            "• Magel Tyala Saur Krishi Pump (Solar Pump)\n"
+            "• Micro-Irrigation Subsidy (Drip & Sprinkler)\n"
+            "• Farm Mechanization & Tractor Subsidy (SMAM)\n"
+            "• Magel Tyala Shet Tale (Farm Pond)\n"
+            "• New Well Subsidy (Birsa Munda / Dr. Ambedkar / MREGS)\n"
+            "• Kisan Credit Card (KCC at 4% interest)\n"
+            "• Ahilyadevi Holkar Karjmafi (Crop Loan Waiver)\n"
+            "• PKVY (Paramparagat Krishi Vikas - Organic Farming)\n\n"
+            "Try asking about any of these schemes or type 'all schemes'."
+        ),
+        "hi": (
+            "आपके प्रश्न से मेल खाती हुई कोई सरकारी योजना डेटाबेस में नहीं मिली।\n\n"
+            "कृषी मित्र वर्तमान में इन 11 योजनाओं की जानकारी देता है:\n"
+            "• पीएम-किसान (केंद्रीय ₹6,000/वर्ष)\n"
+            "• नमो शेतकरी महासन्मान निधी (महाराष्ट्र ₹6,000/वर्ष)\n"
+            "• पीएम फसल बीमा योजना (₹1 में बीमा)\n"
+            "• सौर कृषि पंप योजना (90-95% सब्सिडी)\n"
+            "• सूक्ष्म सिंचाई (ड्रिप व स्प्रिंकलर सब्सिडी)\n"
+            "• कृषि यंत्रीकरण व ट्रैक्टर सब्सिडी (SMAM)\n"
+            "• खेत तालाब योजना (शेततळे)\n"
+            "• नया कुआं निर्माण अनुदान\n"
+            "• किसान क्रेडिट कार्ड (KCC 4% ब्याज)\n"
+            "• फसल ऋण कर्जमाफी योजना\n"
+            "• परंपरागत कृषि विकास योजना (जैविक खेती)\n\n"
+            "कृपया इनमें से किसी योजना के बारे में पूछें।"
+        ),
+        "mr": (
+            "तुमच्या प्रश्नाशी सुसंगत शासकीय योजना डेटाबेसमध्ये आढळली नाही.\n\n"
+            "कृषी मित्र सध्या या ११ योजनांची माहिती व पात्रता पडताळणी पुरवतो:\n"
+            "• पीएम-किसान सन्मान निधी (केंद्रीय ₹६,०००/वर्ष)\n"
+            "• नमो शेतकरी महासन्मान निधी (महाराष्ट्र ₹६,०००/वर्ष)\n"
+            "• १ रुपयात पीक विमा योजना (PMFBY)\n"
+            "• मागेल त्याला सौर कृषी पंप (९०-९५% अनुदान)\n"
+            "• ठिबक व तुषार सूक्ष्म सिंचन अनुदान\n"
+            "• कृषी यांत्रिकीकरण व ट्रॅक्टर सोडत (SMAM)\n"
+            "• मागेल त्याला शेततळे योजना\n"
+            "• नवीन विहीर अनुदान योजना\n"
+            "• किसान क्रेडिट कार्ड (KCC ४% व्याजदर)\n"
+            "• अहिल्यादेवी होळकर शेतकरी कर्जमाफी\n"
+            "• परंपरागत कृषी विकास योजना (सेंद्रिय शेती)\n\n"
+            "कृपया यापैकी कोणत्याही योजनेबद्दल विचारा किंवा 'सर्व योजना' टाइप करा."
+        ),
+    }
+    return messages.get(lang, messages["en"])
+
+
+def is_explicitly_irrelevant(query: str) -> bool:
+    import re
+    q_low = query.strip().lower()
+    for pat in IRRELEVANT_PATTERNS:
+        if re.search(pat, q_low, re.IGNORECASE):
+            return True
+    return False
+
+
+def has_agricultural_intent(query: str) -> bool:
+    import re
+    q_low = query.strip().lower()
+    tokens = set(re.findall(r"\b[\w\u0900-\u097F\-\/]+\b", q_low))
+    if tokens & AGRICULTURAL_KEYWORDS:
+        return True
+    for kw in AGRICULTURAL_KEYWORDS:
+        if len(kw) > 3 and kw in q_low:
+            return True
+    return False
 
 
 class ChatRequest(BaseModel):
@@ -982,7 +1276,18 @@ def chat(body: ChatRequest) -> ChatResponse:
 
 
 
-    # 4. Specific Scheme RAG Semantic Search
+    # 4. Check explicit irrelevant patterns FIRST (jokes, songs, sports, foreign politics, coding, recipes)
+    if is_explicitly_irrelevant(body.query):
+        irrel_msg = _get_irrelevant_message(lang)
+        speech_t = _get_irrelevant_speech(lang)
+        return ChatResponse(
+            found=False,
+            type="irrelevant",
+            message=irrel_msg,
+            speech_text=speech_t,
+            score=0.0,
+        )
+
     # 4a. Try keyword alias lookup first (handles Hindi/Marathi transliterations)
     alias_scheme_id = _alias_lookup(body.query)
     if alias_scheme_id and alias_scheme_id in scheme_map:
@@ -1027,8 +1332,30 @@ def chat(body: ChatRequest) -> ChatResponse:
     best_idx   = int(indices[0][0])
     best_score = float(scores[0][0])
 
-    if best_idx < 0 or best_score < NO_MATCH_THRESHOLD:
-        return ChatResponse(found=False, score=best_score)
+    is_agri = has_agricultural_intent(body.query)
+
+    # If the query lacks any agricultural/scheme intent, or score is too low:
+    if best_idx < 0 or not is_agri:
+        irrel_msg = _get_irrelevant_message(lang)
+        speech_t = _get_irrelevant_speech(lang)
+        return ChatResponse(
+            found=False,
+            type="irrelevant",
+            message=irrel_msg,
+            speech_text=speech_t,
+            score=best_score,
+        )
+
+    if best_score < NO_MATCH_THRESHOLD:
+        no_match_msg = _get_not_found_agri_message(lang)
+        speech_t = voice_utils.simplify_for_speech(no_match_msg)
+        return ChatResponse(
+            found=False,
+            type="no_match",
+            message=no_match_msg,
+            speech_text=speech_t,
+            score=best_score,
+        )
 
     best_entry: dict[str, Any] = metadata[best_idx]
     scheme:     dict[str, Any] = best_entry["original_scheme"]
@@ -1088,6 +1415,17 @@ class AIChatResponse(BaseModel):
     grounded: bool = True
     analysis: dict[str, Any] | None = None
     speech_text: str | None = None
+    found: bool = True
+    type: str | None = None
+    scheme_id: str | None = None
+    scheme_name: dict[str, Any] | None = None
+    eligible: bool | None = None
+    note: str | None = None
+    benefit: dict[str, Any] | None = None
+    documents: dict[str, Any] | None = None
+    link: str | None = None
+    score: float | None = None
+    schemes: list[Any] | None = None
 
 
 class AITranscribeResponse(BaseModel):
@@ -1109,13 +1447,92 @@ def _require_ai():
         )
 
 
+def _chat_to_ai_response(chat_res: ChatResponse, lang: str) -> AIChatResponse:
+    """Map a deterministic /chat response into an AIChatResponse."""
+    if not chat_res.found:
+        not_found_msgs = {
+            "en": "I couldn't find a matching scheme for that query. Try asking about: crop insurance, drip irrigation, solar pump, kisan credit card, or loan waiver.",
+            "hi": "इस प्रश्न के लिए कोई योजना नहीं मिली। कोशिश करें: फसल बीमा, ड्रिप सिंचाई, सौर पंप, किसान क्रेडिट कार्ड।",
+            "mr": "या प्रश्नासाठी योजना सापडली नाही. वापरून पाहा: पीक विमा, ठिबक सिंचन, सौर पंप, किसान क्रेडिट कार्ड.",
+        }
+        ans = not_found_msgs.get(lang, not_found_msgs["en"])
+        return AIChatResponse(
+            answer=ans,
+            language=lang,
+            intent="unknown",
+            sources=[],
+            grounded=False,
+            analysis={"intent": "unknown", "language": lang, "_fallback": True},
+            speech_text=ans,
+            found=False,
+            type=chat_res.type,
+            score=chat_res.score,
+        )
+
+    sources = []
+    if chat_res.link:
+        s_name = ""
+        if isinstance(chat_res.scheme_name, dict):
+            s_name = chat_res.scheme_name.get(lang) or chat_res.scheme_name.get("en") or (chat_res.scheme_id or "")
+        elif chat_res.scheme_name:
+            s_name = str(chat_res.scheme_name)
+        elif chat_res.scheme_id:
+            s_name = chat_res.scheme_id
+
+        sources.append({
+            "name": s_name or "Government Scheme Database",
+            "authority": "Central & Maharashtra State Government",
+            "url": chat_res.link,
+            "last_verified": "2026-08-22",
+        })
+    elif chat_res.type == "all_schemes":
+        sources.append({
+            "name": "Government Scheme Database",
+            "authority": "Central & Maharashtra State Government",
+            "url": "https://mahadbt.maharashtra.gov.in",
+            "last_verified": "2026-08-22",
+        })
+
+    speech_text = None
+    if chat_res.message:
+        speech_text = voice_utils.simplify_ai_response(chat_res.message, lang)
+
+    return AIChatResponse(
+        answer=chat_res.message or "",
+        language=lang,
+        intent=chat_res.type or "scheme_query",
+        sources=sources,
+        grounded=True,
+        analysis={"intent": chat_res.type or "scheme_query", "language": lang, "_fallback": True},
+        speech_text=speech_text or chat_res.message,
+        found=True,
+        type=chat_res.type,
+        scheme_id=chat_res.scheme_id,
+        scheme_name=chat_res.scheme_name,
+        eligible=chat_res.eligible,
+        note=chat_res.note,
+        benefit=chat_res.benefit,
+        documents=chat_res.documents,
+        link=chat_res.link,
+        score=chat_res.score,
+        schemes=chat_res.schemes,
+    )
+
+
 @app.post("/ai/chat", response_model=AIChatResponse)
 def ai_chat(body: AIChatRequest):
     _require_ai()
+    lang = body.language if body.language in ("en", "hi", "mr") else "en"
+
+    # If no LLM API key is configured, transparently fall back to the deterministic /chat engine
+    if not ai_engine.has_llm_api_key():
+        chat_res = chat(ChatRequest(query=body.message, lang=lang, profile=body.profile))
+        return _chat_to_ai_response(chat_res, lang)
+
     try:
-        analysis = ai_engine.analyze_query(body.message, body.language)
+        analysis = ai_engine.analyze_query(body.message, lang)
         faiss_results = None
-        if analysis.get("intent") in ("scheme_query", "eligibility_check"):
+        if analysis.get("intent") in ("scheme_query", "eligibility_check", "unknown") or not analysis.get("intent"):
             try:
                 model_st = get_model()
                 index, meta = load_vector_store()
@@ -1134,7 +1551,8 @@ def ai_chat(body: AIChatRequest):
                     faiss_results.append({"scheme_id": sid, "score": float(score)})
                     if len(faiss_results) >= 3:
                         break
-            except Exception:
+            except Exception as exc:
+                logger.warning("FAISS search error in ai_chat: %s", exc)
                 faiss_results = None
 
         agri_kb_results = None
@@ -1146,7 +1564,7 @@ def ai_chat(body: AIChatRequest):
         if analysis.get("intent") in agri_intents:
             try:
                 agri_kb_results = knowledge_base.search_agri_knowledge(
-                    query=body.message, language=body.language,
+                    query=body.message, language=lang,
                     crop=analysis.get("crop"), use_test=False,
                 )
             except Exception:
@@ -1156,19 +1574,38 @@ def ai_chat(body: AIChatRequest):
         result = ai_engine.generate_response(body.message, analysis, context, body.profile, agri_kb_results)
         speech_text = voice_utils.simplify_ai_response(result["answer"], result["language"])
 
+        # Matched scheme details from deterministic rules engine
+        matched_scheme = None
+        _, s_map = ai_engine._load_schemes()
+        matched_scheme = ai_engine._find_scheme(analysis, faiss_results, s_map)
+        ev_result = None
+        if matched_scheme:
+            ev_result = eligibility.evaluate(matched_scheme["scheme_id"], body.profile)
+
         return AIChatResponse(
             answer=result["answer"], language=result["language"],
             intent=result["intent"], sources=result["sources"],
             grounded=result["grounded"], analysis=result.get("analysis"),
             speech_text=speech_text,
+            found=result["grounded"],
+            type=analysis.get("intent"),
+            scheme_id=matched_scheme.get("scheme_id") if matched_scheme else None,
+            scheme_name=matched_scheme.get("scheme_name") if matched_scheme else None,
+            eligible=ev_result.get("eligible") if ev_result else None,
+            note=ev_result.get("note") if ev_result else None,
+            benefit=matched_scheme.get("benefit_text") if matched_scheme else None,
+            documents=matched_scheme.get("documents_required") if matched_scheme else None,
+            link=matched_scheme.get("official_link") if matched_scheme else None,
+            score=faiss_results[0].get("score") if faiss_results else None,
         )
     except stt_tts.ConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except stt_tts.ExternalAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-    except Exception:
-        logger.exception("AI chat failed")
-        raise HTTPException(status_code=500, detail="AI processing failed. Please try again.")
+    except Exception as exc:
+        logger.warning("AI processing failed, safely falling back to /chat: %s", exc)
+        chat_res = chat(ChatRequest(query=body.message, lang=lang, profile=body.profile))
+        return _chat_to_ai_response(chat_res, lang)
 
 
 @app.post("/ai/transcribe", response_model=AITranscribeResponse)

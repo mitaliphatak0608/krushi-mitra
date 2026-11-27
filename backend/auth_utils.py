@@ -100,3 +100,24 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> dict[str, A
 
     return user
 
+
+def get_current_user_optional(authorization: Optional[str] = Header(None)) -> Optional[dict[str, Any]]:
+    """
+    Optional auth dependency. Returns user dict if valid Bearer token provided,
+    or None if absent/invalid without raising 401.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization.split(" ", 1)[1].strip()
+    payload = decode_access_token(token)
+    if payload is None:
+        return None
+    user_id = payload.get("sub") or payload.get("user_id")
+    if user_id is None:
+        return None
+    try:
+        return database.get_user_by_id(int(user_id))
+    except Exception:
+        return None
+
+
